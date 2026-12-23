@@ -65,9 +65,11 @@ const allowedOrigins = isProduction
   ? [
     frontendUrl,
     'https://app.ipe.city',
+    'https://www.ipe.city',
+    'https://ipe.city',
     'https://ipecity.replit.app'
   ]
-  : ['http://localhost:5000', 'http://127.0.0.1:5000']; // Development domains
+  : ['http://localhost:5000', 'http://127.0.0.1:5000', 'http://localhost:5001', 'http://127.0.0.1:5001']; // Development domains
 
 app.use(cors({
   origin: (origin, callback) => {
@@ -91,7 +93,12 @@ app.use(cors({
 // Note: Security headers including CSP are set in server/middleware/validation.ts
 // via the securityHeaders() middleware function
 
-app.use(express.json({ limit: '10mb' })); // Limit request size
+app.use(express.json({
+  limit: '10mb',
+  verify: (req, _res, buf) => {
+    (req as Request & { rawBody?: Buffer }).rawBody = buf;
+  },
+})); // Limit request size & retain rawBody for Stripe webhook signature verification
 app.use(express.urlencoded({ extended: false, limit: '10mb' }));
 
 // Request logging middleware (simplified - static assets served first)

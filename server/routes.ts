@@ -18,13 +18,20 @@ import attestationRoutes from "./routes/attestation.routes";
 import farcasterRoutes from "./routes/farcaster.routes";
 import passportRoutes from "./routes/passport.routes";
 import projectRoutes from "./routes/project.routes";
+import villageRoutes from "./routes/village.routes";
 
 export async function registerRoutes(app: Express): Promise<Server> {
   // Apply security headers to all routes
   app.use(securityHeaders);
 
-  // Apply request sanitization to all routes
-  app.use(sanitizeRequestBody);
+  // Apply request sanitization to all routes except raw Stripe webhooks
+  app.use((req, res, next) => {
+    if (req.path === '/api/stripe-webhook') return next();
+    return sanitizeRequestBody(req, res, next);
+  });
+
+  // Register Village application, Stripe checkout & webhook routes (used by ipe.city + Peerbase CRM)
+  app.use('/api', villageRoutes);
 
   // Register V2 routes (Privy-based authentication)
   app.use('/api/v2', authRoutes);

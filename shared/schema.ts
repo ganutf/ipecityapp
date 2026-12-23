@@ -913,3 +913,49 @@ export type InsertFarcasterAccount = z.infer<typeof insertFarcasterAccountSchema
 export type AuthRegisterStartRequest = z.infer<typeof authRegisterStartSchema>;
 export type AuthRegisterVerifyRequest = z.infer<typeof authRegisterVerifySchema>;
 export type AuthLoginStartRequest = z.infer<typeof authLoginStartSchema>;
+
+// ============================================
+// IPÊ VILLAGE 2027 APPLICATIONS & STRIPE WEBHOOKS
+// ============================================
+
+export const villageApplications = pgTable("village_applications", {
+  id: varchar("id", { length: 64 }).primaryKey(),
+  memberId: integer("member_id").references(() => members.id, { onDelete: "set null" }),
+  name: text("name").notNull(),
+  email: text("email").notNull(),
+  whatsapp: text("whatsapp").notNull(),
+  profiles: text("profiles").notNull(),
+  twitter: text("twitter"),
+  linkedin: text("linkedin"),
+  instagram: text("instagram"),
+  tiktok: text("tiktok"),
+  youtube: text("youtube"),
+  bio: text("bio").notNull(),
+  workUrl: text("work_url").notNull(),
+  workPitch: text("work_pitch").notNull(),
+  city: text("city").notNull(),
+  country: text("country").notNull(),
+  discountCode: text("discount_code"),
+  bedDays: integer("bed_days").notNull().default(0),
+  residency: text("residency"),
+  residencyPitch: text("residency_pitch"),
+  status: text("status").notNull().default("pending"), // pending | approved | rejected | paid
+  approvedBedDays: integer("approved_bed_days"),
+  reviewedAt: timestamp("reviewed_at"),
+  paidAt: timestamp("paid_at"),
+  stripeSessionId: text("stripe_session_id"),
+  peerbaseContactId: integer("peerbase_contact_id"),
+  submittedAt: timestamp("submitted_at").notNull().defaultNow(),
+}, (table) => [
+  index("idx_village_applications_email").on(table.email),
+  index("idx_village_applications_member_id").on(table.memberId),
+  index("idx_village_applications_status").on(table.status),
+]);
+
+export type VillageApplication = typeof villageApplications.$inferSelect;
+export type InsertVillageApplication = typeof villageApplications.$inferInsert;
+
+export const stripeWebhookEvents = pgTable("stripe_webhook_events", {
+  id: text("id").primaryKey(),
+  processedAt: timestamp("processed_at").notNull().defaultNow(),
+});

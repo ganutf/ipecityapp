@@ -32,6 +32,13 @@ const envVars: EnvVarConfig[] = [
   // ENS Subgraph (TheGraph) — optional; lookup degrades to "no domain" if missing
   { name: 'THEGRAPH_API_KEY', required: false, sensitive: true },
   { name: 'THEGRAPH_ENS_SUBGRAPH_ID', required: false },
+
+  // Ipê Village applications, Stripe & Peerbase CRM sync (optional)
+  { name: 'STRIPE_SECRET_KEY', required: false, sensitive: true },
+  { name: 'STRIPE_WEBHOOK_SECRET', required: false, sensitive: true },
+  { name: 'PEERBASE_CRM_URL', required: false },
+  { name: 'PEERBASE_SYNC_SECRET', required: false, sensitive: true },
+  { name: 'PUBLIC_SITE_URL', required: false },
 ];
 
 /**

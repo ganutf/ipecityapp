@@ -32,7 +32,7 @@ describe("Vercel API bundle", () => {
     expect(readFileSync(path.join(root, "api/index.ts"), "utf8")).toContain('"../dist/server/vercel.mjs"');
   });
 
-  it("loads every chunk and serves requests under plain Node.js, without tsx or path aliases", async () => {
+  it("loads every chunk and serves requests under Vercel's module rules, without tsx or path aliases", async () => {
     const script = `
       import { readdirSync } from "node:fs";
       import { createServer } from "node:http";
@@ -47,7 +47,9 @@ describe("Vercel API bundle", () => {
     `;
     // Nothing configured, not even VERCEL: the app has to load, then report that it is unavailable
     const { PATH, SystemRoot } = process.env;
-    const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
+    // Vercel's launcher rejects require() of ES modules, which plain Node.js allows
+    const args = ["--no-experimental-require-module", "--input-type=module", "-e", script];
+    const { stdout } = await promisify(execFile)(process.execPath, args, {
       cwd: outdir,
       env: { PATH, SystemRoot, NODE_ENV: "production" } as NodeJS.ProcessEnv,
     });

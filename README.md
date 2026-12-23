@@ -97,6 +97,20 @@ npm run build      # Build production bundles
 npm run start      # Start production server
 ```
 
+### Deploying to Vercel
+
+`vercel.json` configures the build, the API function, headers and rewrites.
+
+1. Import the repository in Vercel with the root directory unchanged and Node.js 22 or later.
+2. Add the environment variables from [.env.example](.env.example). Leave out `NODE_ENV`.
+3. Use a `DATABASE_URL` that Vercel can reach, and pick a function region close to the database.
+4. Deploy, then check `/health`, login and a Stripe test webhook.
+5. Point the domain at Vercel and stop the previous server.
+
+Run `npm run db:push` yourself when the schema changes. The Vercel build does not touch the database.
+
+Expired passports are not revoked automatically on Vercel. That job only runs on the long-running server (`npm run start`).
+
 ## Commands
 
 ### Core
@@ -106,6 +120,7 @@ npm run start      # Start production server
 | `npm run dev`       | Start development server         |
 | `npm run build`     | Build production bundle          |
 | `npm run start`     | Start production server          |
+| `npm run build:vercel` | Build everything Vercel needs |
 | `npm run check`     | TypeScript type checking         |
 | `npm run db:push`   | Push schema changes to database  |
 | `npm run db:studio` | Open Drizzle Studio database GUI |
@@ -131,6 +146,9 @@ client/src/               # React frontend
 └── lib/                  # API helpers, query keys, utilities
 
 server/                   # Express backend
+├── app.ts                # Express app shared by both entries
+├── index.ts              # Long-running server entry
+├── vercel.ts             # Vercel function entry (exported by api/index.ts)
 ├── routes/               # V2 API route modules
 ├── services/             # Business logic
 ├── middleware/           # Auth (Privy), validation (Zod)

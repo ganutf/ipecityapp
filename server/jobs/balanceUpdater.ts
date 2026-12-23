@@ -69,7 +69,9 @@ async function runBalanceUpdate(): Promise<void> {
 }
 
 /**
- * Start the balance updater background job
+ * Start the balance updater background job.
+ * It only keeps the cache warm for the long-running server. On Vercel it never
+ * runs, and getCachedBalances() fetches what is missing on demand.
  */
 export async function startBalanceUpdater(): Promise<void> {
   if (intervalId) {

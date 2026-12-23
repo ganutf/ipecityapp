@@ -7,6 +7,11 @@ interface RateLimitStore {
   };
 }
 
+/**
+ * Fixed-window limiter held in process memory. On Vercel each instance keeps its
+ * own counters, which also reset on a cold start, so treat the limits as a
+ * best-effort brake on repeated clicks, not as a global quota.
+ */
 class RateLimiter {
   private store: RateLimitStore = {};
   private windowMs: number;
@@ -17,7 +22,7 @@ class RateLimiter {
     this.maxRequests = maxRequests;
     
     // Clean up expired entries every 5 minutes
-    setInterval(() => this.cleanup(), 5 * 60 * 1000);
+    setInterval(() => this.cleanup(), 5 * 60 * 1000).unref();
   }
 
   private cleanup() {
@@ -31,8 +36,8 @@ class RateLimiter {
 
   private getKey(req: Request): string {
     // Use user ID if authenticated, otherwise fall back to IP
-    const user = (req as Request & { user?: { fid?: number; id?: number } }).user;
-    const userId = user?.fid || user?.id;
+    const { user, member } = req as Request & { user?: { fid?: number; id?: number }; member?: { id: number } };
+    const userId = user?.fid || user?.id || member?.id;
     return userId ? `user:${userId}` : `ip:${req.ip}`;
   }
 
@@ -75,12 +80,13 @@ export function withTimeout<T>(
   timeoutMs: number = 30000,
   operation: string = 'Operation'
 ): Promise<T> {
+  let timer: NodeJS.Timeout;
   return Promise.race([
     promise,
     new Promise<never>((_, reject) => {
-      setTimeout(() => {
+      timer = setTimeout(() => {
         reject(new Error(`${operation} timed out after ${timeoutMs}ms`));
       }, timeoutMs);
     })
-  ]);
+  ]).finally(() => clearTimeout(timer));
 }

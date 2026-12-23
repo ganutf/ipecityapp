@@ -1,15 +1,14 @@
-import express, { type Request, Response, NextFunction } from "express";
-import cors from "cors";
-import { registerRoutes } from "./routes";
+// Long-running server (npm run dev / npm run start). Vercel uses server/vercel.ts instead.
+import express, { type Express } from "express";
+import { createServer } from "http";
+import { createApp, ensureServerReady } from "./app";
 import { setupVite, serveStatic } from "./vite";
-import { initializeDatabase, db } from "./db";
+import { db } from "./db";
 import { mkdirSync } from "fs";
 import { join } from "path";
 import { config } from "dotenv";
 import { resolve } from "path";
 import logger from "./logger";
-import { validateEnvironment } from "./lib/validateEnv";
-import { AppError, getErrorStatus, getErrorMessage } from "./lib/errors";
 
 // Load environment variables from .env file
 const envPath = resolve(process.cwd(), '.env');
@@ -17,17 +16,13 @@ logger.info('Loading environment variables', { envPath });
 config({ path: envPath });
 
 // Ensure logs directory exists in production
-if (process.env.NODE_ENV === 'production') {
+if (process.env.NODE_ENV === 'production' && !process.env.VERCEL) {
   try {
     mkdirSync('logs', { recursive: true });
   } catch (error) {
     // Directory already exists or other error
   }
 }
-
-// Validate required environment variables
-validateEnvironment();
-
 
 // Test database connection
 async function testDatabaseConnection() {
@@ -40,12 +35,10 @@ async function testDatabaseConnection() {
   }
 }
 
-const app = express();
-
 // In production, serve static assets FIRST before any middleware
 // This prevents static assets from being processed by heavy middleware
-const isProduction = process.env.NODE_ENV === 'production';
-if (isProduction) {
+function serveProductionAssets(app: Express) {
+  if (process.env.NODE_ENV !== 'production') return;
   const distPath = resolve(process.cwd(), 'dist', 'public');
 
   // Serve static assets with optimized headers
@@ -58,80 +51,18 @@ if (isProduction) {
   logger.info('Static assets serving configured for production', { distPath });
 }
 
-// Security headers and CORS configuration
-const frontendUrl = process.env.FRONTEND_URL || 'https://app.ipe.city';
-
-const allowedOrigins = isProduction
-  ? [
-    frontendUrl,
-    'https://app.ipe.city',
-    'https://www.ipe.city',
-    'https://ipe.city',
-    'https://ipecity.replit.app'
-  ]
-  : ['http://localhost:5000', 'http://127.0.0.1:5000', 'http://localhost:5001', 'http://127.0.0.1:5001']; // Development domains
-
-app.use(cors({
-  origin: (origin, callback) => {
-    // No origin = page navigations, server-to-server, same-origin requests — always allow
-    if (!origin) {
-      return callback(null, true);
-    }
-
-    if (allowedOrigins.includes(origin)) {
-      return callback(null, true);
-    } else {
-      logger.warn('CORS blocked origin', { origin, allowedOrigins });
-      return callback(new Error('Not allowed by CORS'));
-    }
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With']
-}));
-
-// Note: Security headers including CSP are set in server/middleware/validation.ts
-// via the securityHeaders() middleware function
-
-app.use(express.json({
-  limit: '10mb',
-  verify: (req, _res, buf) => {
-    (req as Request & { rawBody?: Buffer }).rawBody = buf;
-  },
-})); // Limit request size & retain rawBody for Stripe webhook signature verification
-app.use(express.urlencoded({ extended: false, limit: '10mb' }));
-
-// Request logging middleware (simplified - static assets served first)
-app.use((req, res, next) => {
-  const start = Date.now();
-  const path = req.path;
-
-  res.on("finish", () => {
-    const duration = Date.now() - start;
-    if (path.startsWith("/api")) {
-      logger.info('API Request', {
-        method: req.method,
-        path,
-        statusCode: res.statusCode,
-        duration: `${duration}ms`
-      });
-    }
-  });
-
-  next();
-});
-
 (async () => {
   try {
     const startTime = Date.now();
     logger.info('Server startup initiated');
 
-    // Initialize database connection with secure configuration
-    await initializeDatabase();
+    // Validate required environment variables and initialize the database connection
+    await ensureServerReady();
     logger.info(`Database initialization completed in ${Date.now() - startTime}ms`);
 
-    // Register routes
-    const server = await registerRoutes(app);
+    // Create the app and register routes
+    const app = createApp({ beforeMiddleware: serveProductionAssets });
+    const server = createServer(app);
     logger.info(`Route registration completed in ${Date.now() - startTime}ms`);
 
     // Test database connection after server is running (non-blocking for port opening)
@@ -142,24 +73,6 @@ app.use((req, res, next) => {
       } catch (error) {
         logger.error('Database connection test failed', { error: (error as Error)?.message || 'Unknown error' });
       }
-    });
-
-    // Enhanced error handling middleware
-    app.use((err: Error | AppError, req: Request, res: Response, _next: NextFunction) => {
-      const status = getErrorStatus(err);
-      const message = getErrorMessage(err);
-
-      // Log error details for debugging
-      logger.error(`Error ${status}: ${message} on ${req.method} ${req.path}`);
-      if (status >= 500) {
-        logger.error(`Stack trace: ${err.stack}`);
-      }
-
-      res.status(status).json({
-        error: message,
-        status,
-        timestamp: new Date().toISOString()
-      });
     });
 
     // importantly only setup vite in development and after
@@ -189,7 +102,7 @@ app.use((req, res, next) => {
     const serverInstance = server.listen({
       port,
       host: "0.0.0.0",
-      reusePort: true,
+      reusePort: process.platform === "linux", // Windows and macOS reject this option
     }, async () => {
       const totalStartupTime = Date.now() - startTime;
       logger.info(`Server successfully started on port ${port}`, {

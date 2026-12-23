@@ -30,8 +30,8 @@ const logger = winston.createLogger({
   ],
 });
 
-// In production, also log to file
-if (isProduction) {
+// In production, also log to file. Vercel captures the console and its filesystem is read-only.
+if (isProduction && !process.env.VERCEL) {
   logger.add(new winston.transports.File({
     filename: 'logs/error.log',
     level: 'error',

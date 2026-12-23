@@ -1,5 +1,5 @@
 import NodeCache from 'node-cache';
-import { ethers, Contract } from 'ethers';
+import { ethers, Contract, Interface } from 'ethers';
 import logger from '../logger';
 
 /**
@@ -21,21 +21,39 @@ import logger from '../logger';
 // Constants
 const IPE_TOKEN_ADDRESS = '0x5d48b042d4c479a5A9c25410fe0D66b742DC47dE';
 const BASE_CHAIN_ID = 8453;
-const CACHE_KEY = 'ipe_balances';
-const CACHE_TTL = 600; // 10 minutes in seconds
+
+// Multicall3 is deployed at the same address on every major chain, Base included
+const MULTICALL3_ADDRESS = '0xcA11bde05977b3631167028862bE2a173976CA11';
+const MULTICALL_BATCH_SIZE = 250;
+
+const UPDATER_CACHE_TTL = 600; // 10 minutes in seconds, matches the balance updater interval
+const ON_DEMAND_CACHE_TTL = 120; // 2 minutes in seconds, for balances fetched during a request
+
+const RPC_TIMEOUT_MS = 3000;
+const MAX_RPC_ATTEMPTS = 3;
+// After every endpoint tried has failed, serve known values for a while instead of stalling each request
+const FAILURE_COOLDOWN_MS = 30 * 1000;
 
 // ERC20 ABI - minimal interface for balanceOf and decimals
-const ERC20_ABI = [
+const erc20 = new Interface([
   'function balanceOf(address account) view returns (uint256)',
   'function decimals() view returns (uint8)',
+]);
+
+const MULTICALL3_ABI = [
+  'function aggregate3((address target, bool allowFailure, bytes callData)[] calls) view returns ((bool success, bytes returnData)[] returnData)',
 ];
 
-// Initialize cache with 10 minute TTL
+// One entry per lowercased address, local to this process or function instance
 const cache = new NodeCache({
-  stdTTL: CACHE_TTL,
+  stdTTL: ON_DEMAND_CACHE_TTL,
   checkperiod: 120, // Check for expired keys every 2 minutes
   useClones: false, // Better performance, we don't mutate cached objects
 });
+
+// Last balance seen per address, used once the cache entry has expired and the RPC is down
+const lastKnown = new Map<string, BalanceData>();
+let retryRpcAt = 0;
 
 // Multiple RPC endpoints for fallback
 // If BASE_MAINNET_RPC_URL env var is set (e.g., Alchemy, CDP), use it as primary
@@ -57,8 +75,8 @@ const RPC_ENDPOINTS = process.env.BASE_MAINNET_RPC_URL
 
 let currentRpcIndex = 0;
 
-// Initialize provider with fallback support
-function createProvider(): ethers.JsonRpcProvider {
+// Initialize the Multicall3 contract on the current RPC endpoint
+function createMulticall(): Contract {
   const rpcUrl = RPC_ENDPOINTS[currentRpcIndex];
   const isCustomRpc = currentRpcIndex === 0 && process.env.BASE_MAINNET_RPC_URL;
 
@@ -69,13 +87,18 @@ function createProvider(): ethers.JsonRpcProvider {
     type: isCustomRpc ? 'production' : 'public',
   });
 
-  return new ethers.JsonRpcProvider(rpcUrl, BASE_CHAIN_ID, {
+  // ethers defaults to a 5 minute timeout and 12 retries, far longer than a request can wait
+  const request = new ethers.FetchRequest(rpcUrl);
+  request.timeout = RPC_TIMEOUT_MS;
+  request.setThrottleParams({ maxAttempts: 1 });
+
+  const provider = new ethers.JsonRpcProvider(request, BASE_CHAIN_ID, {
     staticNetwork: true, // Optimization for faster calls
   });
+  return new Contract(MULTICALL3_ADDRESS, MULTICALL3_ABI, provider);
 }
 
-let provider = createProvider();
-let tokenContract = new Contract(IPE_TOKEN_ADDRESS, ERC20_ABI, provider);
+let multicall = createMulticall();
 
 // Log RPC configuration on module load
 if (process.env.BASE_MAINNET_RPC_URL) {
@@ -96,15 +119,10 @@ function switchRpcEndpoint() {
   currentRpcIndex = (currentRpcIndex + 1) % RPC_ENDPOINTS.length;
   logger.warn('Switching RPC endpoint', {
     service: 'balanceCache',
-    newRpcUrl: RPC_ENDPOINTS[currentRpcIndex],
     index: currentRpcIndex,
   });
-  provider = createProvider();
-  tokenContract = new Contract(IPE_TOKEN_ADDRESS, ERC20_ABI, provider);
+  multicall = createMulticall();
 }
-
-// Delay helper for rate limiting
-const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 // Balance data structure
 export interface BalanceData {
@@ -119,149 +137,92 @@ export interface BalanceMap {
   [address: string]: BalanceData;
 }
 
-/**
- * Fetch IPE token balances for multiple addresses using multicall pattern
- */
-export async function fetchBulkBalances(addresses: string[]): Promise<BalanceMap> {
-  if (!addresses || addresses.length === 0) {
-    logger.info('No addresses provided to fetchBulkBalances', { service: 'balanceCache' });
-    return {};
+/** ethers puts the request URL, and with it any RPC API key, in error.message but not in shortMessage. */
+function describeError(error: unknown): string {
+  if (ethers.isError(error, 'SERVER_ERROR') || ethers.isError(error, 'TIMEOUT')) return error.shortMessage;
+  return error instanceof Error ? error.message : String(error);
+}
+
+function normalizeAddresses(addresses: string[]): string[] {
+  const unique = new Set(addresses.map((address) => address.toLowerCase()));
+  return Array.from(unique).filter((address) => ethers.isAddress(address));
+}
+
+/** Read the balances of one batch of addresses with a single eth_call. */
+async function readBalances(addresses: string[]): Promise<BalanceMap> {
+  const calls = [
+    erc20.encodeFunctionData('decimals'),
+    ...addresses.map((address) => erc20.encodeFunctionData('balanceOf', [address])),
+  ].map((callData) => ({ target: IPE_TOKEN_ADDRESS, allowFailure: true, callData }));
+
+  const [decimalsResult, ...balanceResults]: Array<{ success: boolean; returnData: string }> =
+    await multicall.aggregate3(calls);
+  if (!decimalsResult.success) {
+    throw new Error('Failed to read token decimals');
   }
+  const decimals = Number(erc20.decodeFunctionResult('decimals', decimalsResult.returnData)[0]);
 
-  try {
-    logger.info('Fetching bulk IPE balances', {
-      service: 'balanceCache',
-      addressCount: addresses.length,
-    });
+  const balances: BalanceMap = {};
+  const timestamp = Date.now();
 
-    const startTime = Date.now();
-
-    // Get decimals (only need to fetch once) with retry logic
-    let decimals!: number;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      try {
-        decimals = await tokenContract.decimals();
-        logger.debug('Token decimals fetched', {
-          service: 'balanceCache',
-          decimals,
-          attempt,
-        });
-        break;
-      } catch (error) {
-        logger.warn('Failed to fetch token decimals', {
-          service: 'balanceCache',
-          attempt,
-          error: error instanceof Error ? error.message : String(error),
-        });
-
-        if (attempt === 3) {
-          throw new Error('Failed to fetch token decimals after 3 attempts');
-        }
-
-        if (attempt < 3) {
-          switchRpcEndpoint();
-          await delay(1000);
-        }
-      }
-    }
-
-    // Fetch balances sequentially with retry logic and delays
-    // Public RPC endpoints have strict rate limits
-    const results: Array<{ address: string; balance: bigint; error: any }> = [];
-    let consecutiveFailures = 0;
-
-    for (let i = 0; i < addresses.length; i++) {
-      const address = addresses[i];
-      let balance: bigint | null = null;
-      let lastError: any = null;
-
-      // Retry up to 3 times with exponential backoff
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          balance = await tokenContract.balanceOf(address);
-          consecutiveFailures = 0; // Reset on success
-          logger.debug('Fetched balance for address', {
-            service: 'balanceCache',
-            address,
-            balance: balance!.toString(),
-            attempt,
-          });
-          break; // Success, exit retry loop
-        } catch (error) {
-          lastError = error;
-          consecutiveFailures++;
-
-          logger.warn('Failed to fetch balance (will retry)', {
-            service: 'balanceCache',
-            address,
-            attempt,
-            error: error instanceof Error ? error.message : String(error),
-          });
-
-          // If we've had many consecutive failures, switch RPC endpoint
-          if (consecutiveFailures >= 3 && attempt < 3) {
-            switchRpcEndpoint();
-            await delay(1000); // Wait 1s after switching
-          } else if (attempt < 3) {
-            // Exponential backoff: 500ms, 1000ms
-            await delay(500 * attempt);
-          }
-        }
-      }
-
-      if (balance !== null) {
-        results.push({ address, balance, error: null });
-      } else {
-        logger.error('Failed to fetch balance after retries', {
-          service: 'balanceCache',
-          address,
-          error: lastError instanceof Error ? lastError.message : String(lastError),
-        });
-        results.push({ address, balance: BigInt(0), error: lastError });
-      }
-
-      // Add delay between requests to avoid rate limiting (100ms)
-      if (i < addresses.length - 1) {
-        await delay(100);
-      }
-    }
-
-    // Build balance map
-    const balanceMap: BalanceMap = {};
-    const timestamp = Date.now();
-
-    for (const result of results) {
-      const formattedBalance = ethers.formatUnits(result.balance, decimals);
-      const displayBalance = parseFloat(formattedBalance).toLocaleString('en-US', {
+  balanceResults.forEach(({ success, returnData }, i) => {
+    if (!success) return; // Left out rather than reported as a zero balance
+    const balance: bigint = erc20.decodeFunctionResult('balanceOf', returnData)[0];
+    balances[addresses[i]] = {
+      address: addresses[i],
+      balance: parseFloat(ethers.formatUnits(balance, decimals)).toLocaleString('en-US', {
         minimumFractionDigits: 0,
         maximumFractionDigits: 2,
+      }),
+      balanceRaw: balance.toString(),
+      decimals,
+      lastUpdated: timestamp,
+    };
+  });
+
+  return balances;
+}
+
+/**
+ * Fetch IPE token balances for multiple addresses through Multicall3.
+ * Moves on to the next RPC endpoint when one fails; throws once the attempts run out.
+ */
+export async function fetchBulkBalances(addresses: string[]): Promise<BalanceMap> {
+  const targets = normalizeAddresses(addresses);
+  const balances: BalanceMap = {};
+  const startTime = Date.now();
+  let failures = 0;
+
+  for (let i = 0; i < targets.length; ) {
+    try {
+      Object.assign(balances, await readBalances(targets.slice(i, i + MULTICALL_BATCH_SIZE)));
+      i += MULTICALL_BATCH_SIZE;
+    } catch (error) {
+      failures++;
+      logger.warn('Failed to fetch IPE balances', {
+        service: 'balanceCache',
+        attempt: failures,
+        error: describeError(error),
       });
-
-      balanceMap[result.address.toLowerCase()] = {
-        address: result.address,
-        balance: displayBalance,
-        balanceRaw: result.balance.toString(),
-        decimals: Number(decimals),
-        lastUpdated: timestamp,
-      };
+      switchRpcEndpoint();
+      if (failures >= MAX_RPC_ATTEMPTS) throw error;
     }
+  }
 
-    const duration = Date.now() - startTime;
-    logger.info('Bulk balance fetch completed', {
-      service: 'balanceCache',
-      addressCount: addresses.length,
-      successCount: Object.keys(balanceMap).length,
-      duration: `${duration}ms`,
-    });
+  logger.info('Bulk balance fetch completed', {
+    service: 'balanceCache',
+    addressCount: targets.length,
+    successCount: Object.keys(balances).length,
+    duration: `${Date.now() - startTime}ms`,
+  });
 
-    return balanceMap;
-  } catch (error) {
-    logger.error('Failed to fetch bulk balances', {
-      service: 'balanceCache',
-      error: error instanceof Error ? error.message : String(error),
-      stack: error instanceof Error ? error.stack : undefined,
-    });
-    throw error;
+  return balances;
+}
+
+function storeBalances(balances: BalanceMap, ttl: number) {
+  for (const [address, data] of Object.entries(balances)) {
+    cache.set(address, data, ttl);
+    lastKnown.set(address, data);
   }
 }
 
@@ -270,71 +231,46 @@ export async function fetchBulkBalances(addresses: string[]): Promise<BalanceMap
  */
 export async function updateBalanceCache(addresses: string[]): Promise<void> {
   try {
-    logger.info('Updating balance cache', {
-      service: 'balanceCache',
-      addressCount: addresses.length,
-    });
-
-    const balances = await fetchBulkBalances(addresses);
-    cache.set(CACHE_KEY, balances);
-
-    logger.info('Balance cache updated successfully', {
-      service: 'balanceCache',
-      balanceCount: Object.keys(balances).length,
-    });
+    storeBalances(await fetchBulkBalances(addresses), UPDATER_CACHE_TTL);
   } catch (error) {
     logger.error('Failed to update balance cache', {
       service: 'balanceCache',
-      error: error instanceof Error ? error.message : String(error),
+      error: describeError(error),
     });
     // Don't throw - we want the background job to continue even if one update fails
   }
 }
 
 /**
- * Get cached balances, or fetch if not in cache
+ * Get balances from the cache and fetch only the missing ones, so it works with
+ * or without the background updater. Never throws: if the RPC is unavailable, an
+ * address gets its last known balance, or is left out if there is none.
  */
 export async function getCachedBalances(addresses: string[]): Promise<BalanceMap> {
-  // Try to get from cache first
-  const cached = cache.get<BalanceMap>(CACHE_KEY);
+  const requested = normalizeAddresses(addresses);
+  const balances: BalanceMap = cache.mget<BalanceData>(requested);
+  const missing = requested.filter((address) => !balances[address]);
+  if (missing.length === 0) return balances;
 
-  if (cached) {
-    logger.debug('Returning cached balances', {
-      service: 'balanceCache',
-      cachedAddressCount: Object.keys(cached).length,
-      requestedAddressCount: addresses.length,
-    });
-
-    // Filter to only requested addresses
-    const filtered: BalanceMap = {};
-    for (const addr of addresses) {
-      const lowerAddr = addr.toLowerCase();
-      if (cached[lowerAddr]) {
-        filtered[lowerAddr] = cached[lowerAddr];
-      }
+  if (Date.now() >= retryRpcAt) {
+    try {
+      const fresh = await fetchBulkBalances(missing);
+      storeBalances(fresh, ON_DEMAND_CACHE_TTL);
+      Object.assign(balances, fresh);
+    } catch (error) {
+      retryRpcAt = Date.now() + FAILURE_COOLDOWN_MS;
+      logger.error('IPE balances unavailable, using last known values', {
+        service: 'balanceCache',
+        addressCount: missing.length,
+        error: describeError(error),
+      });
     }
-
-    // If we have all requested addresses in cache, return immediately
-    if (Object.keys(filtered).length === addresses.length) {
-      return filtered;
-    }
-
-    logger.debug('Cache miss for some addresses, fetching missing balances', {
-      service: 'balanceCache',
-      cachedCount: Object.keys(filtered).length,
-      requestedCount: addresses.length,
-    });
   }
 
-  // Cache miss or incomplete - fetch fresh data
-  logger.info('Cache miss, fetching fresh balances', {
-    service: 'balanceCache',
-    addressCount: addresses.length,
-  });
-
-  const balances = await fetchBulkBalances(addresses);
-  cache.set(CACHE_KEY, balances);
-
+  for (const address of missing) {
+    const known = lastKnown.get(address);
+    if (!balances[address] && known) balances[address] = known;
+  }
   return balances;
 }
 
@@ -350,7 +286,9 @@ export async function getCachedBalance(address: string): Promise<BalanceData | n
  * Clear the cache (useful for testing or manual refresh)
  */
 export function clearCache(): void {
-  cache.del(CACHE_KEY);
+  cache.flushAll();
+  lastKnown.clear();
+  retryRpcAt = 0;
   logger.info('Balance cache cleared', { service: 'balanceCache' });
 }
 
@@ -358,12 +296,9 @@ export function clearCache(): void {
  * Get cache statistics
  */
 export function getCacheStats() {
-  const keys = cache.keys();
-  const stats = cache.getStats();
-
   return {
-    hasCache: keys.includes(CACHE_KEY),
-    stats,
-    ttl: CACHE_TTL,
+    hasCache: cache.keys().length > 0,
+    stats: cache.getStats(),
+    ttl: ON_DEMAND_CACHE_TTL,
   };
 }

@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "cross-env NODE_ENV=development tsx server/index.ts",
     "build": "vite build",
+    "build:api": "node scripts/build-api.mjs",
+    "build:vercel": "npm run build && npm run build:api",
     "start": "cross-env NODE_ENV=production tsx server/index.ts",
     "check": "tsc",
     "db:push": "drizzle-kit push",
@@ -81,7 +83,7 @@
     "express-session": "^1.18.1",
     "framer-motion": "^11.13.1",
     "input-otp": "^1.4.2",
-    "isomorphic-dompurify": "^2.26.0",
+    "isomorphic-dompurify": "~2.26.0",
     "lucide-react": "^0.453.0",
     "next-themes": "^0.4.6",
     "node-cache": "^5.1.2",

@@ -1,5 +1,4 @@
 import type { Express, Request } from "express";
-import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { getCurrentUTC } from "@shared/pulseUtils";
 import QRCode from "qrcode";
@@ -20,7 +19,7 @@ import passportRoutes from "./routes/passport.routes";
 import projectRoutes from "./routes/project.routes";
 import villageRoutes from "./routes/village.routes";
 
-export async function registerRoutes(app: Express): Promise<Server> {
+export function registerRoutes(app: Express): void {
   // Apply security headers to all routes
   app.use(securityHeaders);
 
@@ -105,6 +104,4 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.status(500).json({ error: "Failed to generate QR code" });
     }
   });
-
-  return createServer(app);
 }

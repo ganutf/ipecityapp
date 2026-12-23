@@ -7,11 +7,6 @@ import { PassThrough } from "node:stream";
 import type { Express, Request, Response as ExpressResponse } from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { revokeSubdomain } = vi.hoisted(() => ({ revokeSubdomain: vi.fn() }));
-vi.mock("../lib/ensSubdomainService", () => ({
-  getEnsSubdomainService: () => ({ revokeSubdomain }),
-}));
-
 const ENV = {
   VERCEL: "1",
   VERCEL_URL: "ipe-preview.vercel.app",
@@ -25,18 +20,16 @@ const ENV = {
   EAS_ATTESTATION_MNEMONIC: "unused",
   ENS_ADMIN_MNEMONIC: "unused",
   STRIPE_WEBHOOK_SECRET: "whsec_test",
-  CRON_SECRET: "cron-secret-for-tests",
 };
 
 let app: Express;
-let storage: typeof import("../storage")["storage"];
 let servers: Server[];
 
 /** Fresh module graph per test, like a cold start. */
 async function coldStart() {
   vi.resetModules();
   ({ default: app } = await import("../vercel"));
-  ({ storage } = await import("../storage"));
+  const { storage } = await import("../storage");
   vi.spyOn(storage, "getAllMembers").mockResolvedValue([]);
 }
 
@@ -49,14 +42,12 @@ async function serve(listener: RequestListener = app): Promise<string> {
 
 beforeEach(async () => {
   servers = [];
-  revokeSubdomain.mockReset().mockResolvedValue("0xhash");
   for (const [name, value] of Object.entries(ENV)) vi.stubEnv(name, value);
   await coldStart();
 }, 60_000);
 
 afterEach(async () => {
   await Promise.all(servers.map((server) => new Promise((resolve) => server.close(resolve))));
-  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
@@ -116,89 +107,10 @@ describe("Vercel entry point", () => {
     expect((await fetch(`${url}/health`)).status).toBe(200);
   });
 
-  it("does not require optional variables such as CRON_SECRET", async () => {
-    vi.stubEnv("CRON_SECRET", "");
+  it("does not require optional variables such as RESEND_API_KEY", async () => {
+    vi.stubEnv("RESEND_API_KEY", "");
     const { validateEnvironment } = await import("../lib/validateEnv");
     expect(() => validateEnvironment()).not.toThrow();
-  });
-});
-
-describe("GET /api/cron/passport-expiry", () => {
-  const member = (id: number, ipeUsername: string | null = `member${id}`) => ({ id, ipeUsername }) as never;
-  const callCron = async (authorization = `Bearer ${ENV.CRON_SECRET}`) =>
-    fetch(`${await serve()}/api/cron/passport-expiry`, { headers: authorization ? { authorization } : {} });
-
-  it("returns 503 when CRON_SECRET is not configured", async () => {
-    vi.stubEnv("CRON_SECRET", "");
-    const expired = vi.spyOn(storage, "getExpiredActivePassports");
-    expect((await callCron("Bearer ")).status).toBe(503);
-    expect(expired).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ["missing", ""],
-    ["wrong", "Bearer wrong"],
-    ["same length but wrong", `Bearer ${"x".repeat(ENV.CRON_SECRET.length)}`],
-    ["not a bearer token", ENV.CRON_SECRET],
-  ])("returns 401 when the secret is %s", async (_name, authorization) => {
-    const expired = vi.spyOn(storage, "getExpiredActivePassports");
-    expect((await callCron(authorization)).status).toBe(401);
-    expect(expired).not.toHaveBeenCalled();
-  });
-
-  it("revokes expired passports and reports the counts", async () => {
-    vi.spyOn(storage, "getExpiredActivePassports").mockResolvedValue([member(1), member(2), member(3, null)]);
-    const revoke = vi.spyOn(storage, "revokePassport").mockResolvedValue(member(1));
-    revokeSubdomain.mockResolvedValueOnce("0xhash").mockRejectedValueOnce(new Error("rpc down"));
-
-    const res = await callCron();
-    expect(res.status).toBe(200);
-    expect(res.headers.get("cache-control")).toBe("no-store");
-    expect(await res.json()).toMatchObject({
-      status: "completed",
-      expiredCount: 3,
-      revokedCount: 1,
-      failedCount: 1,
-      noUsernameCount: 1,
-      remainingCount: 0,
-    });
-    // Only the member whose on-chain revocation succeeded is updated
-    expect(revoke.mock.calls).toEqual([[1]]);
-  });
-
-  it("returns 500 when the check itself fails", async () => {
-    vi.spyOn(storage, "getExpiredActivePassports").mockRejectedValue(new Error("connection refused"));
-    const res = await callCron();
-    expect(res.status).toBe(500);
-    expect(await res.json()).toMatchObject({ status: "failed" });
-  });
-
-  it("stops starting revocations when the time budget runs low", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.spyOn(storage, "getExpiredActivePassports").mockResolvedValue([member(1), member(2), member(3)]);
-    vi.spyOn(storage, "revokePassport").mockResolvedValue(member(1));
-    revokeSubdomain.mockImplementation(async () => {
-      vi.setSystemTime(Date.now() + 30_000);
-      return "0xhash";
-    });
-
-    const { runPassportExpiryCheck } = await import("../jobs/passportExpiryJob");
-    expect(await runPassportExpiryCheck({ timeBudgetMs: 50_000 })).toMatchObject({ revokedCount: 1, remainingCount: 2 });
-    // The long-running server passes no budget and works through everyone
-    expect(await runPassportExpiryCheck()).toMatchObject({ revokedCount: 3, remainingCount: 0 });
-  });
-
-  it("counts a revocation that outlives the budget as failed instead of hanging", async () => {
-    vi.useFakeTimers();
-    vi.spyOn(storage, "getExpiredActivePassports").mockResolvedValue([member(1)]);
-    const revoke = vi.spyOn(storage, "revokePassport");
-    revokeSubdomain.mockReturnValue(new Promise(() => {}));
-
-    const { runPassportExpiryCheck } = await import("../jobs/passportExpiryJob");
-    const run = runPassportExpiryCheck({ timeBudgetMs: 50_000 });
-    await vi.advanceTimersByTimeAsync(50_000);
-    expect(await run).toMatchObject({ status: "completed", revokedCount: 0, failedCount: 1 });
-    expect(revoke).not.toHaveBeenCalled();
   });
 });
 
@@ -279,14 +191,5 @@ describe("vercel.json", () => {
 
     const headers = config.headers[0].headers as Array<{ key: string; value: string }>;
     expect(Object.fromEntries(headers.map(({ key, value }) => [key, value]))).toEqual(expected);
-  });
-
-  it("schedules a cron path that the app serves", async () => {
-    vi.spyOn(storage, "getExpiredActivePassports").mockResolvedValue([]);
-    const url = await serve();
-    for (const { path: cronPath } of config.crons) {
-      const res = await fetch(url + cronPath, { headers: { authorization: `Bearer ${ENV.CRON_SECRET}` } });
-      expect(res.status).toBe(200);
-    }
   });
 });

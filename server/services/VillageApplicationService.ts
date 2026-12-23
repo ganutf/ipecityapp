@@ -9,7 +9,6 @@ import {
 } from "@shared/schema";
 import { db } from "../db";
 import { storage } from "../storage";
-import { verifyBearerSecret } from "../lib/bearerAuth";
 import { sendEmailDetailed } from "../lib/email";
 import logger from "../logger";
 
@@ -342,7 +341,10 @@ export function parseVillageApplication(body: any): { data?: VillageApplicationI
 }
 
 export function verifySyncSecret(authHeader: string | undefined, secret = process.env.PEERBASE_SYNC_SECRET): boolean {
-  return verifyBearerSecret(authHeader, secret);
+  if (!secret || !authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const provided = Buffer.from(authHeader.slice(7), "utf8");
+  const expected = Buffer.from(secret, "utf8");
+  return provided.length === expected.length && timingSafeEqual(provided, expected);
 }
 
 export function verifyStripeSignature(

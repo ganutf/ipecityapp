@@ -122,7 +122,6 @@ Required for development:
 - `SESSION_SECRET`: Session encryption secret
 - `VITE_WALLETCONNECT_PROJECT_ID`: WalletConnect project ID
 - `EMAIL_TEST_MODE`: Set `true` for development (logs emails instead of sending)
-- `CRON_SECRET`: Protects `/api/cron/*` (needed on Vercel only)
 
 ### Admin System
 - Admin privileges are determined by `memberType = 'admin'` in the database
@@ -136,11 +135,11 @@ Required for development:
 - Winston structured logging (console only on Vercel)
 
 ### Vercel
-The client is served as static files and all of Express runs as one function (`api/index.ts`). `vercel.json` holds the build, rewrites, headers and cron.
+The client is served as static files and all of Express runs as one function (`api/index.ts`). `vercel.json` holds the build, rewrites and headers.
 - **Bundling**: Vercel does not resolve `@shared/*` in `api/`, so `npm run build:api` bundles the server into `dist/server` first. npm packages stay external and Vercel traces them, so load them by literal name.
 - **Express export**: `api/index.ts` must export the Express app itself. Wrapping it in a handler lets Vercel consume the request body, which breaks `rawBody` and Stripe signatures.
-- **No background work**: nothing runs between requests. Await work before responding; put scheduled work in `server/routes/cron.routes.ts` and `vercel.json`.
-- **Passport expiry**: daily at 06:00 UTC via `GET /api/cron/passport-expiry` with `CRON_SECRET`. The long-running server uses `startPassportExpiryJob()` instead. Never run both against the same database and wallet.
+- **No background work**: nothing runs between requests. Await work before responding.
+- **Passport expiry**: not automatic on Vercel. `startPassportExpiryJob()` only runs on the long-running server, and nothing else checks `membershipExpiresAt`. Expired members stay active until an admin calls `POST /api/v2/admin/revoke-passport`.
 - **Per-instance state**: rate limits and caches live in memory, so each function instance has its own.
 - **Read-only disk**: do not write files at runtime.
 - **CSP**: page headers in `vercel.json` mirror `securityHeaders` in `server/middleware/validation.ts`. Change both together (a test compares them).

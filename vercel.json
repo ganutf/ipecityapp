@@ -57,11 +57,5 @@
         }
       ]
     }
-  ],
-  "crons": [
-    {
-      "path": "/api/cron/passport-expiry",
-      "schedule": "0 6 * * *"
-    }
   ]
 }

@@ -18,7 +18,6 @@ import farcasterRoutes from "./routes/farcaster.routes";
 import passportRoutes from "./routes/passport.routes";
 import projectRoutes from "./routes/project.routes";
 import villageRoutes from "./routes/village.routes";
-import cronRoutes from "./routes/cron.routes";
 
 export function registerRoutes(app: Express): void {
   // Apply security headers to all routes
@@ -32,9 +31,6 @@ export function registerRoutes(app: Express): void {
 
   // Register Village application, Stripe checkout & webhook routes (used by ipe.city + Peerbase CRM)
   app.use('/api', villageRoutes);
-
-  // Scheduled jobs triggered over HTTP (Vercel Cron)
-  app.use('/api/cron', cronRoutes);
 
   // Register V2 routes (Privy-based authentication)
   app.use('/api/v2', authRoutes);

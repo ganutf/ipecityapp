@@ -12,10 +12,24 @@ neonConfig.webSocketConstructor = ws;
 export let pool: NeonPool | PgPool;
 export let db: ReturnType<typeof neonDrizzle> | ReturnType<typeof pgDrizzle>;
 
+// On Vercel every function instance opens its own pool, so keep each one small
+// and hand idle connections back quickly. Elsewhere the driver defaults apply.
+const poolLimits = process.env.VERCEL
+  ? { max: 5, idleTimeoutMillis: 5_000, connectionTimeoutMillis: 10_000 }
+  : {};
+
+// Without a listener, an idle connection dropped by the database (routine while
+// a serverless instance is suspended) is thrown as an uncaught exception.
+const logIdleClientError = (error: Error) => {
+  logger.warn('Idle database connection closed', { error: error.message });
+};
+
 /**
- * Initialize database connection
+ * Initialize database connection. Does nothing if it is already initialized.
  */
 export async function initializeDatabase(): Promise<void> {
+  if (isDatabaseInitialized()) return;
+
   try {
     // Get database URL directly from environment variable
     const databaseUrl = process.env.DATABASE_URL;
@@ -34,13 +48,17 @@ export async function initializeDatabase(): Promise<void> {
     
     if (isNeonDatabase) {
       // Use Neon serverless driver for cloud databases
-      pool = new NeonPool({ connectionString: databaseUrl });
-      db = neonDrizzle({ client: pool, schema });
+      const neonPool = new NeonPool({ connectionString: databaseUrl, ...poolLimits });
+      neonPool.on('error', logIdleClientError);
+      pool = neonPool;
+      db = neonDrizzle({ client: neonPool, schema });
       logger.info('Database connection initialized successfully (Neon serverless)');
     } else {
-      // Use standard PostgreSQL driver for local development
-      pool = new PgPool({ connectionString: databaseUrl });
-      db = pgDrizzle({ client: pool, schema });
+      // Use standard PostgreSQL driver for any other PostgreSQL server
+      const pgPool = new PgPool({ connectionString: databaseUrl, ...poolLimits });
+      pgPool.on('error', logIdleClientError);
+      pool = pgPool;
+      db = pgDrizzle({ client: pgPool, schema });
       logger.info('Database connection initialized successfully (PostgreSQL)');
     }
 

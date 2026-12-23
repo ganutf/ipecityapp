@@ -14,6 +14,7 @@ yarn-error.log*
 # Build outputs
 dist/
 build/
+.vercel
 attached_assets/
 
 # Database

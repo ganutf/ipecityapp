@@ -1,5 +1,4 @@
 import type { Express, Request } from "express";
-import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { getCurrentUTC } from "@shared/pulseUtils";
 import QRCode from "qrcode";
@@ -19,8 +18,9 @@ import farcasterRoutes from "./routes/farcaster.routes";
 import passportRoutes from "./routes/passport.routes";
 import projectRoutes from "./routes/project.routes";
 import villageRoutes from "./routes/village.routes";
+import cronRoutes from "./routes/cron.routes";
 
-export async function registerRoutes(app: Express): Promise<Server> {
+export function registerRoutes(app: Express): void {
   // Apply security headers to all routes
   app.use(securityHeaders);
 
@@ -32,6 +32,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   // Register Village application, Stripe checkout & webhook routes (used by ipe.city + Peerbase CRM)
   app.use('/api', villageRoutes);
+
+  // Scheduled jobs triggered over HTTP (Vercel Cron)
+  app.use('/api/cron', cronRoutes);
 
   // Register V2 routes (Privy-based authentication)
   app.use('/api/v2', authRoutes);
@@ -105,6 +108,4 @@ export async function registerRoutes(app: Express): Promise<Server> {
       res.status(500).json({ error: "Failed to generate QR code" });
     }
   });
-
-  return createServer(app);
 }

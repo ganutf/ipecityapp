@@ -15,6 +15,7 @@ Legacy name: "Ipê City Pulse" (deprecated — use "Ipê Platform"). The repo di
 npm run dev     # Start development server (client + server)
 npm run build   # Build production bundle
 npm run start   # Start production server
+npm run build:vercel  # Build client and server, plus the API bundle for Vercel
 ```
 
 ### Database Operations
@@ -57,6 +58,10 @@ server/              # Express.js backend
 ├── routes/          # V2 API route modules (auth, admin, pulse, passport, etc.)
 ├── middleware/       # Auth middleware (privyAuth.ts), validation
 ├── services/        # Business logic (MemberAdminService, PassportService, PulseService, ...)
+├── app.ts           # Express app factory (createApp) + ensureServerReady(), shared by both entries
+├── index.ts         # Long-running server (dev / start), runs the background jobs
+├── vercel.ts        # Vercel entry, bundled by scripts/build-api.mjs and exported by api/index.ts
+├── jobs/            # Passport expiry and balance refresh
 ├── db.ts            # Database connection setup
 ├── storage.ts       # Database query layer
 └── lib/             # Server utilities (ensLookup, ensSubgraph, ensSubdomainService, email, ...)
@@ -117,6 +122,7 @@ Required for development:
 - `SESSION_SECRET`: Session encryption secret
 - `VITE_WALLETCONNECT_PROJECT_ID`: WalletConnect project ID
 - `EMAIL_TEST_MODE`: Set `true` for development (logs emails instead of sending)
+- `CRON_SECRET`: Protects `/api/cron/*` (needed on Vercel only)
 
 ### Admin System
 - Admin privileges are determined by `memberType = 'admin'` in the database
@@ -127,16 +133,26 @@ Required for development:
 ### Testing and Deployment
 - Health check endpoint at `/health`
 - Graceful shutdown handling
-- Winston structured logging
+- Winston structured logging (console only on Vercel)
+
+### Vercel
+The client is served as static files and all of Express runs as one function (`api/index.ts`). `vercel.json` holds the build, rewrites, headers and cron.
+- **Bundling**: Vercel does not resolve `@shared/*` in `api/`, so `npm run build:api` bundles the server into `dist/server` first. npm packages stay external and Vercel traces them, so load them by literal name.
+- **Express export**: `api/index.ts` must export the Express app itself. Wrapping it in a handler lets Vercel consume the request body, which breaks `rawBody` and Stripe signatures.
+- **No background work**: nothing runs between requests. Await work before responding; put scheduled work in `server/routes/cron.routes.ts` and `vercel.json`.
+- **Passport expiry**: daily at 06:00 UTC via `GET /api/cron/passport-expiry` with `CRON_SECRET`. The long-running server uses `startPassportExpiryJob()` instead. Never run both against the same database and wallet.
+- **Per-instance state**: rate limits and caches live in memory, so each function instance has its own.
+- **Read-only disk**: do not write files at runtime.
+- **CSP**: page headers in `vercel.json` mirror `securityHeaders` in `server/middleware/validation.ts`. Change both together (a test compares them).
 
 ### Branch Model & Deployment Flow
 Trunk-based, single long-lived branch:
-- `main` — source of truth. Coolify production app auto-deploys on every push to `main`.
+- `main` — source of truth. Vercel deploys production on every push to `main` once the project is connected. The Coolify app also auto-deploys from `main` until it is switched off.
 
 Day-to-day flow:
 1. Branch off `main` (`jean/short-description`), commit, push.
 2. Open a PR to `main`. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs `npm run check` + `npm run test`. A teammate reviews.
-3. Merge. Coolify auto-deploys to prod.
+3. Merge. Production deploys automatically.
 
 **Branch protection** on `main`: require PR + 1 review + green CI; direct pushes and force pushes blocked. **Do not commit directly to `main`.**
 

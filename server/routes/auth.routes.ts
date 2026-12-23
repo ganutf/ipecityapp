@@ -659,7 +659,8 @@ router.post('/auth/application/submit', privyAuthMiddleware, async (req: PrivyAu
       ipeUsername,
     });
 
-    notifyAdminsOfApplication(updatedMember).catch((err) => {
+    // Awaited because Vercel can suspend the instance as soon as the response is sent
+    await notifyAdminsOfApplication(updatedMember).catch((err) => {
       logger.error('Failed to notify admins of new application', {
         memberId,
         error: err instanceof Error ? err.message : String(err),

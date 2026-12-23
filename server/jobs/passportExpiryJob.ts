@@ -1,40 +1,79 @@
 import { storage } from '../storage';
 import { getEnsSubdomainService } from '../lib/ensSubdomainService';
+import { withTimeout } from '../lib/rateLimiter';
 import logger from '../logger';
 
 // Check interval: every hour
 const CHECK_INTERVAL = 60 * 60 * 1000;
 
+// A revocation waits for two mainnet receipts. Under a time budget, don't start one with less time left than this.
+const MIN_REVOCATION_WINDOW_MS = 25 * 1000;
+
 let intervalId: NodeJS.Timeout | null = null;
 let isRunning = false;
+
+export interface PassportExpiryOptions {
+  /**
+   * Stop before this many milliseconds have passed. Serverless callers need it
+   * because the platform kills the function at its maximum duration. Members not
+   * reached stay active and expired, so the next run picks them up.
+   */
+  timeBudgetMs?: number;
+}
+
+export interface PassportExpiryResult {
+  /** `skipped` means another check was already running in this process. */
+  status: 'completed' | 'skipped' | 'failed';
+  expiredCount: number;
+  revokedCount: number;
+  failedCount: number;
+  /** Expired members without a username, so there is no subdomain to revoke. */
+  noUsernameCount: number;
+  /** Expired members left for the next run because the time budget ran out. */
+  remainingCount: number;
+  durationMs: number;
+}
 
 /**
  * Find active members whose membership has expired and revoke their passports.
  * Calls ENS Registry to reclaim the subdomain, then updates DB status to passport_revoked.
+ * Never throws: the outcome is in the returned summary.
  */
-async function runPassportExpiryCheck(): Promise<void> {
+export async function runPassportExpiryCheck({ timeBudgetMs }: PassportExpiryOptions = {}): Promise<PassportExpiryResult> {
+  const startTime = Date.now();
+  const result: PassportExpiryResult = {
+    status: 'completed',
+    expiredCount: 0,
+    revokedCount: 0,
+    failedCount: 0,
+    noUsernameCount: 0,
+    remainingCount: 0,
+    durationMs: 0,
+  };
+
   if (isRunning) {
     logger.warn('Passport expiry check already in progress, skipping', {
       service: 'passportExpiryJob',
     });
-    return;
+    return { ...result, status: 'skipped' };
   }
 
   try {
     isRunning = true;
-    const startTime = Date.now();
 
     logger.info('Starting passport expiry check', {
       service: 'passportExpiryJob',
     });
 
     const expiredMembers = await storage.getExpiredActivePassports();
+    result.expiredCount = expiredMembers.length;
 
     if (expiredMembers.length === 0) {
       logger.info('Passport expiry check: no expired passports found', {
         service: 'passportExpiryJob',
       });
-      return;
+      result.durationMs = Date.now() - startTime;
+      return result;
     }
 
     logger.info('Found expired passports to revoke', {
@@ -43,11 +82,11 @@ async function runPassportExpiryCheck(): Promise<void> {
     });
 
     const ensService = getEnsSubdomainService();
-    let revokedCount = 0;
-    let failedCount = 0;
 
-    for (const member of expiredMembers) {
+    for (let index = 0; index < expiredMembers.length; index++) {
+      const member = expiredMembers[index];
       if (!member.ipeUsername) {
+        result.noUsernameCount++;
         logger.warn('Member has no ipeUsername, skipping revocation', {
           service: 'passportExpiryJob',
           memberId: member.id,
@@ -55,10 +94,23 @@ async function runPassportExpiryCheck(): Promise<void> {
         continue;
       }
 
+      const timeLeft = timeBudgetMs === undefined ? undefined : timeBudgetMs - (Date.now() - startTime);
+      if (timeLeft !== undefined && timeLeft < MIN_REVOCATION_WINDOW_MS) {
+        result.remainingCount = expiredMembers.length - index;
+        logger.warn('Passport expiry check out of time, leaving the rest for the next run', {
+          service: 'passportExpiryJob',
+          remainingCount: result.remainingCount,
+        });
+        break;
+      }
+
       try {
-        const txHash = await ensService.revokeSubdomain(member.ipeUsername);
+        const revocation = ensService.revokeSubdomain(member.ipeUsername);
+        const txHash = timeLeft === undefined
+          ? await revocation
+          : await withTimeout(revocation, timeLeft, 'Passport revocation');
         await storage.revokePassport(member.id);
-        revokedCount++;
+        result.revokedCount++;
 
         logger.info('Passport revoked for expired member', {
           service: 'passportExpiryJob',
@@ -67,7 +119,7 @@ async function runPassportExpiryCheck(): Promise<void> {
           txHash,
         });
       } catch (error) {
-        failedCount++;
+        result.failedCount++;
         logger.error('Failed to revoke passport for member', {
           service: 'passportExpiryJob',
           memberId: member.id,
@@ -78,19 +130,19 @@ async function runPassportExpiryCheck(): Promise<void> {
       }
     }
 
-    const duration = Date.now() - startTime;
+    result.durationMs = Date.now() - startTime;
     logger.info('Passport expiry check completed', {
       service: 'passportExpiryJob',
-      revokedCount,
-      failedCount,
-      duration: `${duration}ms`,
+      ...result,
     });
+    return result;
   } catch (error) {
     logger.error('Passport expiry check job failed', {
       service: 'passportExpiryJob',
       error: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
     });
+    return { ...result, status: 'failed', durationMs: Date.now() - startTime };
   } finally {
     isRunning = false;
   }
@@ -98,7 +150,8 @@ async function runPassportExpiryCheck(): Promise<void> {
 
 /**
  * Start the passport expiry background job.
- * Runs immediately on startup, then every hour.
+ * Runs immediately on startup, then every hour. Only for the long-running
+ * server: on Vercel, a cron job calls GET /api/cron/passport-expiry instead.
  */
 export function startPassportExpiryJob(): void {
   if (intervalId) {
@@ -159,6 +212,3 @@ export function getPassportExpiryJobStatus() {
     checkInterval: CHECK_INTERVAL,
   };
 }
-
-// Exported for manual triggering in tests / admin scripts
-export { runPassportExpiryCheck };

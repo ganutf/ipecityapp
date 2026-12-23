@@ -39,6 +39,9 @@ const envVars: EnvVarConfig[] = [
   { name: 'PEERBASE_CRM_URL', required: false },
   { name: 'PEERBASE_SYNC_SECRET', required: false, sensitive: true },
   { name: 'PUBLIC_SITE_URL', required: false },
+
+  // Authenticates Vercel Cron requests to /api/cron/* (optional; those routes return 503 without it)
+  { name: 'CRON_SECRET', required: false, sensitive: true },
 ];
 
 /**

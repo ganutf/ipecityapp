@@ -38,12 +38,13 @@ function getEmailConfig() {
 interface EmailParams {
   to: string;
   from: string;
+  replyTo?: string;
   subject: string;
   text?: string;
   html?: string;
 }
 
-export async function sendEmail(params: EmailParams): Promise<boolean> {
+export async function sendEmailDetailed(params: EmailParams): Promise<{ ok: boolean; skipped?: boolean; id?: string; error?: string }> {
   const config = getEmailConfig();
 
   // Test mode - log emails without sending them (controlled by EMAIL_TEST_MODE env var)
@@ -53,13 +54,13 @@ export async function sendEmail(params: EmailParams): Promise<boolean> {
       from: params.from,
       subject: params.subject,
     });
-    return true;
+    return { ok: true, skipped: true };
   }
 
   // Send real emails (development or production)
   if (!config.resendClient) {
     logger.error('Cannot send email: RESEND_API_KEY not configured');
-    return false;
+    return { ok: false, skipped: true, error: 'RESEND_API_KEY not configured' };
   }
 
   try {
@@ -68,18 +69,32 @@ export async function sendEmail(params: EmailParams): Promise<boolean> {
       to: params.to,
       subject: params.subject,
     };
-    
+    if (params.replyTo) emailData.replyTo = params.replyTo;
     if (params.text) emailData.text = params.text;
     if (params.html) emailData.html = params.html;
-    
+
     const result = await config.resendClient!.emails.send(emailData);
-    
+    if (result?.error) {
+      logger.error('Resend rejected email', {
+        to: params.to,
+        subject: params.subject,
+        error: result.error.message || String(result.error),
+      });
+      return { ok: false, error: result.error.message || 'Resend rejected email' };
+    }
+
     logger.info(`Email sent to ${params.to}`);
-    return true;
+    return { ok: true, id: result?.data?.id };
   } catch (error) {
-    logger.error('Email sending failed', { error: error instanceof Error ? error.message : String(error) });
-    return false;
+    const message = error instanceof Error ? error.message : String(error);
+    logger.error('Email sending failed', { error: message });
+    return { ok: false, error: message };
   }
+}
+
+export async function sendEmail(params: EmailParams): Promise<boolean> {
+  const res = await sendEmailDetailed(params);
+  return res.ok;
 }
 
 export function generateVerificationCode(): string {

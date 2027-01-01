@@ -5,7 +5,7 @@ This repository runs Ipê Platform, including membership, Village applications, 
 ## Local checks and releases
 
 - `npm run dev` starts Express and the client. Run `npm run check` and `npm test` before review. The [CI workflow](.github/workflows/ci.yml) checks both. Use `npm run build` for the Vite client or `npm run build:vercel` for the client and bundled API.
-- Work on a branch from `main` and open a PR. Get approval and passing checks before merging. Production deploys from `main` to Vercel. The previous Coolify app also deployed from `main`, so confirm it is off before treating Vercel as the only deployment. Verify the deployment settings before an authorized rollback.
+- Work on a branch from `main` and open a PR. Get approval and passing checks before merging. Production deploys from `main` to Vercel only. For an authorized rollback, redeploy an earlier Vercel deployment. Coolify is retired, so treat `docs/BUILD_DEPLOY_REVIEW.md` and `nixpacks.toml` as historical.
 - Use synthetic data and isolated services. Confirm the database target before applying schema changes. Keep production writes, emails, charges and blockchain actions out of routine tests. Never include secrets, wallet material or member records in output.
 
 ## Application boundaries
